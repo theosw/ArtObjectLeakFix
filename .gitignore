@@ -1,0 +1,16 @@
+build/
+dist/
+out/
+.vs/
+.vscode/
+CMakeUserPresets.json
+.nexus.json
+NEXUS_DESCRIPTION.md
+NEXUS_DESCRIPTION.bbcode.txt
+*.user
+*.suo
+*.log
+*.zip
+*.pdb
+*.ilk
+*.obj
