@@ -130,4 +130,34 @@ namespace aolf::pe
                    static_cast<LPCWSTR>(addr), &mod) != 0 &&
                mod != nullptr;
     }
+
+    // Validates a foreign vtable hook target: must be committed executable memory and not inside our own module.
+    // Allows both other loaded DLLs and VirtualAlloc'd trampolines/JIT thunks.
+    inline bool IsExecutableForeignTarget(const void* addr, const void* selfAddress) noexcept
+    {
+        if (!addr) return false;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        const DWORD prot = mbi.Protect;
+        if ((prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        constexpr DWORD kExecMask =
+            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if ((prot & kExecMask) == 0) return false;
+
+        HMODULE selfMod = nullptr;
+        HMODULE targetMod = nullptr;
+        if (selfAddress &&
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                static_cast<LPCWSTR>(selfAddress), &selfMod) &&
+            selfMod &&
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                static_cast<LPCWSTR>(addr), &targetMod) &&
+            targetMod == selfMod) {
+            return false;
+        }
+        return true;
+    }
 }  // namespace aolf::pe

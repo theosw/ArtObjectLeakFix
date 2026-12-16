@@ -86,13 +86,22 @@ namespace
     {
         std::uintptr_t mreVt;
         std::uintptr_t mreDetach;
+        std::uintptr_t ownedCtrlVt;
+        std::uintptr_t ownedCamCtrlVt;
+        std::uintptr_t isFinished;
         std::uintptr_t processListsPtr;
         std::uintptr_t spinLockGuardCtor;
-        std::uintptr_t mainDraw;
-        std::uintptr_t mainDrawCallSite;
-        std::uintptr_t playerSingleton;
-        std::uintptr_t niRttiBSFadeNode;
     };
+
+    aolf::match::PeImageView RebindView(const aolf::match::PeImageView& orig, std::vector<std::uint8_t>& buf)
+    {
+        aolf::match::PeImageView v = orig;
+        v.imageBase = buf.data();
+        v.text.data = buf.data() + orig.text.rva;
+        v.rdata.data = buf.data() + orig.rdata.rva;
+        v.data.data = buf.data() + orig.data.rva;
+        return v;
+    }
 
     void VerifyFullImageAndNegativeTests(
         const char* label,
@@ -102,101 +111,135 @@ namespace
     {
         const auto m = aolf::FindAndVerifyArtLeakFix(view);
         if (!m.detachFound) std::cerr << "  detachFail: " << (m.detachFailReason ? m.detachFailReason : "null") << "\n";
-        if (!m.zombieFound) std::cerr << "  zombieFail: " << (m.zombieFailReason ? m.zombieFailReason : "null") << "\n";
-        if (!m.drawDedupFound) std::cerr << "  drawDedupFail: " << (m.drawDedupFailReason ? m.drawDedupFailReason : "null") << "\n";
+        if (!m.cleanupFound) std::cerr << "  cleanupFail: " << (m.cleanupFailReason ? m.cleanupFailReason : "null") << "\n";
+
         EXPECT(m.detachFound);
-        EXPECT(m.zombieFound);
-        EXPECT(m.drawDedupFound);
+        EXPECT(!m.usedDetachSiblingFallback);
+        EXPECT(m.cleanupFound);
         EXPECT(m.mreVtableRva == exp.mreVt);
         EXPECT(m.mreDetachImplRva == exp.mreDetach);
+        EXPECT(m.ownedControllerVtableRva == exp.ownedCtrlVt);
+        EXPECT(m.ownedCameraControllerVtableRva == exp.ownedCamCtrlVt);
+        EXPECT(m.isFinishedRva == exp.isFinished);
         EXPECT(m.processListsPtrRva == exp.processListsPtr);
         EXPECT(m.spinLockGuardCtorRva == exp.spinLockGuardCtor);
-        EXPECT(m.mainDrawRva == exp.mainDraw);
-        EXPECT(m.mainDrawCallSiteRva == exp.mainDrawCallSite);
-        EXPECT(!m.usedMainDrawFallback);
-        EXPECT(m.playerSingletonRva == exp.playerSingleton);
-        EXPECT(m.niRttiBSFadeNodeRva == exp.niRttiBSFadeNode);
 
-        // Verify dynamically extracted offsets
-        EXPECT(m.offsets.mreArtObject3D == 0xC8);
-        EXPECT(m.offsets.mreFlags == 0xD0);
-        EXPECT(m.offsets.mreArtObject == 0xB8);
-        EXPECT(m.offsets.mreTarget == 0x38);
-        EXPECT(m.offsets.mreFinished == 0x40);
+        // Verify all dynamically extracted offsets.
         EXPECT(m.offsets.mreLifetime == 0x10);
         EXPECT(m.offsets.mreAge == 0x20);
+        EXPECT(m.offsets.mreController == 0x30);
+        EXPECT(m.offsets.mreTarget == 0x38);
+        EXPECT(m.offsets.mreFinished == 0x40);
+        EXPECT(m.offsets.mreArtObject == 0xB8);
+        EXPECT(m.offsets.mreHitEffectArtData == 0xC0);
+        EXPECT(m.offsets.mreArtObject3D == 0xC8);
+        EXPECT(m.offsets.mreFlags == 0xD0);
         EXPECT(m.offsets.niRefCount == 0x08);
         EXPECT(m.offsets.niParent == 0x30);
         EXPECT(m.offsets.niDeleteThisSlot == 1);
         EXPECT(m.offsets.niDetachChild2Slot == 0x38);
-        EXPECT(m.offsets.niDetachChildAt2Slot == 0x3A);
-        EXPECT(m.offsets.niChildrenData == 0x118);
-        EXPECT(m.offsets.niChildrenSize == 0x122);
         EXPECT(m.offsets.processListsData == 0x108);
         EXPECT(m.offsets.processListsSize == 0x118);
         EXPECT(m.offsets.processListsLock == 0x120);
-        EXPECT(m.offsets.playerGet3D1Slot == 0x6F);
 
-        // Coexistence test: simulate ENB / Community Shaders / Hitch Hunter hooking Main::Draw E8 site before us.
+        // Coexistence test: simulate an earlier-loading DLL hooking ModelReferenceEffect::DetachImpl (vt[0x3E]).
+        // Must still recover vanilla DetachImpl via sibling-window fallback and leave Part 2 intact!
         {
             std::vector<std::uint8_t> modImg = origImg;
-            EXPECT(modImg[exp.mainDrawCallSite] == 0xE8);
-            const std::int32_t outOfTextRel = 0x50000000;
-            std::memcpy(modImg.data() + exp.mainDrawCallSite + 1, &outOfTextRel, 4);
-
-            aolf::match::PeImageView modView = view;
-            modView.imageBase = modImg.data();
-            modView.text.data = modImg.data() + view.text.rva;
-            modView.rdata.data = modImg.data() + view.rdata.rva;
-            modView.data.data = modImg.data() + view.data.rva;
+            const std::uint64_t foreignHookVa = 0x7FF812345678ull;
+            std::memcpy(modImg.data() + exp.mreVt + 0x3E * 8u, &foreignHookVa, sizeof(foreignHookVa));
+            const auto modView = RebindView(view, modImg);
 
             const auto mCoex = aolf::FindAndVerifyArtLeakFix(modView);
             EXPECT(mCoex.detachFound);
-            EXPECT(mCoex.zombieFound);
-            EXPECT(mCoex.drawDedupFound);
-            EXPECT(mCoex.usedMainDrawFallback);
-            EXPECT(mCoex.mainDrawCallSiteRva == exp.mainDrawCallSite);
+            EXPECT(mCoex.usedDetachSiblingFallback);
+            EXPECT(mCoex.mreDetachImplRva == exp.mreDetach);
+            EXPECT(mCoex.cleanupFound);
+            EXPECT(mCoex.offsets.mreArtObject3D == 0xC8);
+            EXPECT(mCoex.offsets.niParent == 0x30);
         }
 
-        // Negative fail-closed test 1: corrupt MRE::DetachImpl -> Part 1 and Part 2 fail closed, Part 3 still succeeds.
+        // Negative fail-closed test 1: foreign slot 0x3E + duplicate DetachImpl body in sibling window -> Part 1 fails closed, Part 2 succeeds.
+        {
+            std::vector<std::uint8_t> ambImg = origImg;
+            const std::uint64_t foreignHookVa = 0x7FF812345678ull;
+            std::memcpy(ambImg.data() + exp.mreVt + 0x3E * 8u, &foreignHookVa, sizeof(foreignHookVa));
+
+            const auto* detachRng = aolf::pe::FindRuntimeFunction(view.pdata, exp.mreDetach);
+            EXPECT(detachRng != nullptr);
+            const std::size_t detachLen = detachRng ? (detachRng->endRva - detachRng->beginRva) : 0;
+
+            // Find another .pdata function in the sibling window that is at least detachLen bytes long and is not Init/Update.
+            std::uint64_t ptrBase = 0;
+            aolf::match::FindVtableByRtti(view, "ModelReferenceEffect", &ptrBase);
+            const std::uintptr_t initRva = aolf::match::ReadVtableSlotRva(view, exp.mreVt, 0x36, ptrBase);
+            const std::uintptr_t updRva = aolf::match::ReadVtableSlotRva(view, exp.mreVt, 0x28, ptrBase);
+            const std::uintptr_t winLo = std::min(initRva, updRva);
+            const std::uintptr_t winHi = aolf::match::ReadVtableSlotRva(view, exp.mreVt, 0x2C, ptrBase);
+
+            std::uintptr_t cloneTarget = 0;
+            for (const auto& r : view.pdata) {
+                if (r.beginRva <= winLo || r.beginRva >= winHi) continue;
+                if (r.beginRva == exp.mreDetach || r.beginRva == initRva || r.beginRva == updRva) continue;
+                const std::size_t rlen = r.endRva - r.beginRva;
+                if (rlen >= detachLen && rlen <= 0x300) {
+                    cloneTarget = r.beginRva;
+                    break;
+                }
+            }
+            EXPECT(cloneTarget != 0);
+            if (cloneTarget != 0 && detachLen > 0) {
+                std::memcpy(ambImg.data() + cloneTarget, origImg.data() + exp.mreDetach, detachLen);
+                const auto ambView = RebindView(view, ambImg);
+                const auto mAmb = aolf::FindAndVerifyArtLeakFix(ambView);
+                EXPECT(!mAmb.detachFound);
+                EXPECT(mAmb.detachFailReason != nullptr);
+                EXPECT(mAmb.cleanupFound);
+            }
+        }
+
+        // Negative fail-closed test 2: corrupt MRE::DetachImpl body -> Part 1 fails closed, Part 2 STILL succeeds (decoupled).
         {
             std::vector<std::uint8_t> badImg = origImg;
             std::memset(badImg.data() + exp.mreDetach, 0x90, 0x100);
-            aolf::match::PeImageView badView = view;
-            badView.imageBase = badImg.data();
-            badView.text.data = badImg.data() + view.text.rva;
-            badView.rdata.data = badImg.data() + view.rdata.rva;
-            badView.data.data = badImg.data() + view.data.rva;
+            const auto badView = RebindView(view, badImg);
 
             const auto mBad = aolf::FindAndVerifyArtLeakFix(badView);
             EXPECT(!mBad.detachFound);
             EXPECT(mBad.detachFailReason != nullptr);
-            EXPECT(!mBad.zombieFound);
-            EXPECT(mBad.drawDedupFound);
+            EXPECT(mBad.cleanupFound);
         }
 
-        // Negative fail-closed test 2: corrupt Main::Draw body -> Part 3 fails closed, Part 1 and Part 2 still succeed.
+        // Negative fail-closed test 3: foreign MRE::Update slot (vt[0x28]) -> Part 2 fails closed, Part 1 STILL succeeds (decoupled).
         {
             std::vector<std::uint8_t> badImg = origImg;
-            std::memset(badImg.data() + exp.mainDraw, 0x90, 0x80);
-            aolf::match::PeImageView badView = view;
-            badView.imageBase = badImg.data();
-            badView.text.data = badImg.data() + view.text.rva;
-            badView.rdata.data = badImg.data() + view.rdata.rva;
-            badView.data.data = badImg.data() + view.data.rva;
+            const std::uint64_t foreignHookVa = 0x7FF812345678ull;
+            std::memcpy(badImg.data() + exp.mreVt + 0x28 * 8u, &foreignHookVa, sizeof(foreignHookVa));
+            const auto badView = RebindView(view, badImg);
 
             const auto mBad = aolf::FindAndVerifyArtLeakFix(badView);
             EXPECT(mBad.detachFound);
-            EXPECT(mBad.zombieFound);
-            EXPECT(!mBad.drawDedupFound);
-            EXPECT(mBad.drawDedupFailReason != nullptr);
+            EXPECT(!mBad.cleanupFound);
+            EXPECT(mBad.cleanupFailReason != nullptr);
         }
 
-        std::cout << "test_binary_matcher: verified FULL match + coexistence + fail-closed on " << label
-                  << " (MRE::DetachImpl=+0x" << std::hex << m.mreDetachImplRva
-                  << ", ProcessLists=+0x" << m.processListsPtrRva
-                  << ", Main::DrawSite=+0x" << m.mainDrawCallSiteRva
-                  << ", Player=+0x" << m.playerSingletonRva << std::dec << ")\n";
+        // Negative fail-closed test 4: corrupt `mov [rcx], rdx` in BSSpinLockGuard::ctor -> Part 2 fails closed, Part 1 succeeds.
+        {
+            std::vector<std::uint8_t> badImg = origImg;
+            std::memset(badImg.data() + exp.spinLockGuardCtor, 0x90, 0x28);
+            const auto badView = RebindView(view, badImg);
+
+            const auto mBad = aolf::FindAndVerifyArtLeakFix(badView);
+            EXPECT(mBad.detachFound);
+            EXPECT(!mBad.cleanupFound);
+            EXPECT(mBad.cleanupFailReason != nullptr);
+        }
+
+        std::cout << "test_binary_matcher: verified FULL match + foreign-slot chaining + decoupled fail-closed on " << label
+                  << " (DetachImpl=+0x" << std::hex << m.mreDetachImplRva
+                  << ", OwnedCtrl=+0x" << m.ownedControllerVtableRva
+                  << ", IsFinished=+0x" << m.isFinishedRva
+                  << ", ProcessLists=+0x" << m.processListsPtrRva << std::dec << ")\n";
     }
 
     void TestEmptyImageFailsClosed()
@@ -204,16 +247,14 @@ namespace
         aolf::match::PeImageView empty{};
         const auto m = aolf::FindAndVerifyArtLeakFix(empty);
         EXPECT(!m.detachFound);
-        EXPECT(!m.zombieFound);
-        EXPECT(!m.drawDedupFound);
+        EXPECT(!m.cleanupFound);
         EXPECT(m.detachFailReason != nullptr);
-        EXPECT(m.zombieFailReason != nullptr);
-        EXPECT(m.drawDedupFailReason != nullptr);
+        EXPECT(m.cleanupFailReason != nullptr);
     }
 
     void TestLocalRealBinariesIfPresent()
     {
-        // 1. SE 1.5.97 (full check if unpacked .text; RTTI/vtable/pdata check if SteamStub-packed on disk)
+        // 1. SE 1.5.97 (full check if decrypted .text; RTTI/vtable/.pdata check if SteamStub-encrypted on disk)
         {
             wchar_t pathBuf[32768]{};
             const DWORD len = GetEnvironmentVariableW(L"AOLF_TEST_EXE_1597", pathBuf, static_cast<DWORD>(std::size(pathBuf)));
@@ -227,38 +268,31 @@ namespace
                     std::uint64_t ptrBase = 0;
                     const std::uintptr_t mreVt = aolf::match::FindVtableByRtti(view, "ModelReferenceEffect", &ptrBase);
                     const std::uintptr_t refVt = aolf::match::FindVtableByRtti(view, "ReferenceEffect", &ptrBase);
-                    const std::uintptr_t niVt = aolf::match::FindVtableByRtti(view, "NiNode", &ptrBase);
-                    const std::uintptr_t bfVt = aolf::match::FindVtableByRtti(view, "BSFadeNode", &ptrBase);
-                    const std::uintptr_t pcVt = aolf::match::FindVtableByRtti(view, "PlayerCharacter", &ptrBase);
+                    const std::uintptr_t ownedVt = aolf::match::FindVtableByRtti(view, "OwnedController", &ptrBase);
+                    const std::uintptr_t ownedCamVt = aolf::match::FindVtableByRtti(view, "OwnedCameraEffectController", &ptrBase);
                     EXPECT(mreVt == 0x163A640);
                     EXPECT(refVt == 0x163B590);
-                    EXPECT(niVt == 0x1764D50);
-                    EXPECT(bfVt == 0x184CB50);
-                    EXPECT(pcVt == 0x16635E0);
+                    EXPECT(ownedVt == 0x156ADC8);
+                    EXPECT(ownedCamVt == 0x156AEE8);
 
                     const std::uintptr_t detachRva = aolf::match::ReadVtableSlotRva(view, mreVt, 0x3E, ptrBase);
                     const std::uintptr_t getTypeRva = aolf::match::ReadVtableSlotRva(view, mreVt, 0x2C, ptrBase);
-                    const std::uintptr_t dca2Rva = aolf::match::ReadVtableSlotRva(view, niVt, 0x3A, ptrBase);
-                    const std::uintptr_t get3d1Rva = aolf::match::ReadVtableSlotRva(view, pcVt, 0x6F, ptrBase);
                     EXPECT(detachRva == 0x558C00);
                     EXPECT(getTypeRva == 0x5599E0);
-                    EXPECT(dca2Rva == 0xC57ED0);
-                    EXPECT(get3d1Rva == 0x6A0690);
 
-                    // If .text is unpacked (MRE::GetType == `mov eax, 9; ret`), also verify full matcher!
                     static constexpr std::uint8_t kGetType9[6] = { 0xB8, 0x09, 0x00, 0x00, 0x00, 0xC3 };
                     const bool unpacked = std::memcmp(img.data() + getTypeRva, kGetType9, sizeof(kGetType9)) == 0;
                     if (unpacked) {
                         const auto m = aolf::FindAndVerifyArtLeakFix(view);
                         EXPECT(m.detachFound);
-                        EXPECT(m.zombieFound);
-                        EXPECT(m.drawDedupFound);
-                        std::cout << "test_binary_matcher: verified FULL unpacked SE 1.5.97 (MRE::DetachImpl=+0x"
+                        EXPECT(m.cleanupFound);
+                        std::cout << "test_binary_matcher: verified FULL unpacked SE 1.5.97 (DetachImpl=+0x"
                                   << std::hex << m.mreDetachImplRva << ", ProcessLists=+0x" << m.processListsPtrRva
-                                  << ", Main::DrawSite=+0x" << m.mainDrawCallSiteRva << std::dec << ")\n";
+                                  << std::dec << ")\n";
                     } else {
-                        std::cout << "test_binary_matcher: verified RTTI/vtable/.pdata on SteamStub SE 1.5.97 "
-                                     "(MRE::DetachImpl=+0x" << std::hex << detachRva << std::dec << ")\n";
+                        std::cout << "test_binary_matcher: verified RTTI/vtable/.pdata only on SteamStub SE 1.5.97 "
+                                     "(decrypted .text NOT verified; DetachImpl=+0x"
+                                  << std::hex << detachRva << ", OwnedCtrl=+0x" << ownedVt << std::dec << ")\n";
                     }
                 }
             } else {
@@ -290,7 +324,7 @@ namespace
                     if (hasUnpacked) {
                         VerifyFullImageAndNegativeTests(
                             "AE 1.6.1170", img, view,
-                            { 0x187EC50, 0x5C8C60, 0x20F69B0, 0x1949B0, 0x6444B0, 0x64447D, 0x31874F8, 0x332A288 });
+                            { 0x187EC50, 0x5C8C60, 0x17AF4C8, 0x17AF5E8, 0x5CCB70, 0x20F69B0, 0x1949B0 });
                     }
                 }
             } else {
@@ -310,7 +344,7 @@ namespace
                     EXPECT(aolf::match::BuildImageView(img.data(), view));
                     VerifyFullImageAndNegativeTests(
                         "AE 1.7.104", img, view,
-                        { 0x18F95D8, 0x5D77D0, 0x219E570, 0x199FA0, 0x656E60, 0x656E2D, 0x3230778, 0x33D3C88 });
+                        { 0x18F95D8, 0x5D77D0, 0x1828B08, 0x1828C28, 0x5DB6E0, 0x219E570, 0x199FA0 });
                 }
             } else {
                 std::cout << "test_binary_matcher: SKIPPED AE 1.7.104 (set AOLF_TEST_EXE_17104 to enable)\n";

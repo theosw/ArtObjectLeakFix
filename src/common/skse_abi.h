@@ -41,12 +41,23 @@ namespace aolf::skse
         bool (*RegisterListener)(PluginHandle listener, const char* sender, void (*handler)(SKSEMessage*));
     };
 
-    struct SKSETrampolineInterface
+    // Verified against skse64_1_5_97.dll, skse64_1_6_1170.dll, and skse64_1_7_104.dll:
+    // TaskDelegate has NO virtual destructor; vtable[0] is Run() and vtable[1] is Dispose().
+    class TaskDelegate
     {
-        std::uint32_t interfaceVersion;
-        void* (*AllocateFromBranchPool)(PluginHandle plugin, std::size_t size);
-        void* (*AllocateFromLocalPool)(PluginHandle plugin, std::size_t size);
+    public:
+        virtual void Run() = 0;
+        virtual void Dispose() = 0;
     };
+
+    struct SKSETaskInterface
+    {
+        static constexpr std::uint32_t kInterfaceVersion = 2;
+        std::uint32_t interfaceVersion;
+        void (*AddTask)(TaskDelegate* task);
+        void (*AddUITask)(void* task);
+    };
+    static_assert(offsetof(SKSETaskInterface, AddTask) == 8);
 
     struct SKSEPluginVersionData
     {
@@ -73,8 +84,8 @@ namespace aolf::skse
     static_assert(sizeof(SKSEPluginVersionData) == 0x350);
 
     // SKSE interface IDs
+    inline constexpr std::uint32_t kInterface_Task = 4;
     inline constexpr std::uint32_t kInterface_Messaging = 5;
-    inline constexpr std::uint32_t kInterface_Trampoline = 7;
 
     // SKSE message types
     inline constexpr std::uint32_t kMessage_PostLoad = 0;
@@ -98,6 +109,6 @@ namespace aolf::skse
         return (runtimeVersion & 0xFu) == 1u;
     }
 
-    inline constexpr std::uint32_t kPluginVersion = MakePluginVersion(1, 0, 0, 0);
-    inline constexpr const char* kPluginVersionString = "1.0.0";
+    inline constexpr std::uint32_t kPluginVersion = MakePluginVersion(1, 0, 1, 0);
+    inline constexpr const char* kPluginVersionString = "1.0.1";
 }  // namespace aolf::skse

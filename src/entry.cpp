@@ -1,24 +1,22 @@
-// ArtObjectLeakFix: standalone universal SKSE64 engine bugfix plugin.
-// Fixes ModelReferenceEffect::DetachImpl leaving orphaned artObject3D nodes attached
-// to actor skeletons, cleans up accumulated zombie ModelReferenceEffects in ProcessLists,
-// and deduplicates save-baked duplicate BSFadeNode orphans on the player skeleton.
-// Supports Skyrim SE 1.5.97, AE 1.6.x, and AE 1.7.x in a single DLL with zero CommonLib,
-// zero Address Library, zero hardcoded offsets, and zero save-file footprint.
+// ArtObjectLeakFix: standalone SKSE64 cleanup and detach-guard plugin.
+// Part 1 (DetachGuard): chains onto ModelReferenceEffect::DetachImpl at kPostLoad and detaches
+//   any artObject3D still parented after vanilla teardown.
+// Part 2 (StuckEffectCleanup): periodically scans ProcessLists via SKSE TaskInterface under
+//   Skyrim's own spinlock and marks stuck duplicate OwnedController infinite-lifetime
+//   ModelReferenceEffects finished for normal vanilla teardown.
+// Zero CommonLib, zero Address Library, zero .text patching, zero save-file footprint.
 
 #include "art_object_leak_fix.h"
-#include "common/detour.h"
 #include "common/ini.h"
 #include "common/logger.h"
 #include "common/matcher_utils.h"
 #include "common/skse_abi.h"
 
-#include <algorithm>
 #include <cstdint>
 
 namespace
 {
     aolf::ArtLeakConfig g_cfg{};
-    bool g_deferredInstalled = false;
 
     void LogRuntimeBanner(const aolf::skse::SKSEInterface* skse)
     {
@@ -32,42 +30,28 @@ namespace
                   skse ? skse->skseVersion : 0);
     }
 
-    void LoadConfig()
-    {
-        const std::wstring iniPath = aolf::ini::GetPluginIniPath(L"ArtObjectLeakFix.ini");
-        g_cfg.enabled = aolf::ini::ReadBool(iniPath, L"General", L"Enabled", true);
-        g_cfg.detachOrphanFix = aolf::ini::ReadBool(iniPath, L"General", L"DetachOrphanFix", true);
-        g_cfg.zombieMreCleanup = aolf::ini::ReadBool(iniPath, L"General", L"ZombieMRECleanup", true);
-        g_cfg.playerFadeNodeDedup = aolf::ini::ReadBool(iniPath, L"General", L"PlayerFadeNodeDedup", true);
-        g_cfg.duplicateThreshold = static_cast<std::uint32_t>(
-            std::max(2, aolf::ini::ReadInt(iniPath, L"General", L"DuplicateThreshold", 4)));
-        g_cfg.pruneIntervalFrames = static_cast<std::uint32_t>(
-            std::max(32, aolf::ini::ReadInt(iniPath, L"General", L"PruneIntervalFrames", 256)));
-    }
-
-    void InstallDeferred()
-    {
-        if (g_deferredInstalled) return;
-        g_deferredInstalled = true;
-        // Deferred hook runs at kDataLoaded so ENB, Community Shaders, ReShade,
-        // SPS, Hitch Hunter, and other Main::Draw hooks install first and stay preserved.
-        aolf::InstallDeferred(g_cfg);
-    }
-
     void OnSkseMessage(aolf::skse::SKSEMessage* msg)
     {
         if (!msg) return;
         switch (msg->type) {
+            case aolf::skse::kMessage_PostLoad:
+                aolf::InstallPostLoad();
+                break;
             case aolf::skse::kMessage_DataLoaded:
                 aolf::Log("kDataLoaded received");
-                InstallDeferred();
+                aolf::StartCleanupScheduler();
+                break;
+            case aolf::skse::kMessage_PreLoadGame:
+                aolf::OnPreLoadGame();
                 break;
             case aolf::skse::kMessage_PostLoadGame:
-                aolf::ArmPostLoadPrune();
-                aolf::LogSummary("kPostLoadGame");
+                if (msg->data != nullptr) {
+                    aolf::OnGameLoaded();
+                    aolf::LogSummary("kPostLoadGame");
+                }
                 break;
             case aolf::skse::kMessage_NewGame:
-                aolf::ArmPostLoadPrune();
+                aolf::OnGameLoaded();
                 aolf::LogSummary("kNewGame");
                 break;
             case aolf::skse::kMessage_SaveGame:
@@ -114,25 +98,29 @@ __declspec(dllexport) bool SKSEPlugin_Load(const aolf::skse::SKSEInterface* skse
         return true;
     }
 
-    LoadConfig();
-    aolf::hook::GlobalPool().Initialize(skse);
+    const std::wstring iniPath = aolf::ini::GetPluginIniPath(L"ArtObjectLeakFix.ini");
+    g_cfg = aolf::LoadConfigFromIni(iniPath, true);
 
     const auto* exeBase = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
     aolf::match::PeImageView img{};
     if (!aolf::match::BuildImageView(exeBase, img)) {
-        aolf::Log("[Init] [warn] could not parse SkyrimSE.exe PE sections; aborting hook install");
+        aolf::Log("[Init] [warn] could not parse SkyrimSE.exe PE sections; aborting");
         return true;
     }
 
-    aolf::InstallLoadTime(img, g_cfg);
+    const auto* taskIface = static_cast<const aolf::skse::SKSETaskInterface*>(
+        skse->QueryInterface(aolf::skse::kInterface_Task));
+
+    aolf::DiscoverLoadTime(img, g_cfg, taskIface);
 
     auto* messaging = static_cast<aolf::skse::SKSEMessagingInterface*>(
         skse->QueryInterface(aolf::skse::kInterface_Messaging));
     if (messaging && messaging->RegisterListener &&
         messaging->RegisterListener(skse->GetPluginHandle(), "SKSE", OnSkseMessage)) {
-        aolf::Log("[Init] registered SKSE messaging listener (Main::Draw chain armed for kDataLoaded)");
+        aolf::Log("[Init] registered SKSE messaging listener (DetachGuard at kPostLoad, StuckEffectCleanup at kDataLoaded)");
     } else {
-        aolf::Log("[Init] [warn] SKSE messaging interface unavailable; deferred Main::Draw chain skipped");
+        aolf::Log("[Init] [warn] SKSE messaging interface unavailable; installing DetachGuard now and skipping cleanup scheduler");
+        aolf::InstallPostLoad();
     }
 
     return true;
@@ -140,11 +128,9 @@ __declspec(dllexport) bool SKSEPlugin_Load(const aolf::skse::SKSEInterface* skse
 
 }  // extern "C"
 
-BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
+BOOL APIENTRY DllMain(HMODULE, DWORD, LPVOID)
 {
-    if (reason == DLL_PROCESS_DETACH) {
-        aolf::LogSummary("shutdown");
-        aolf::GlobalLogger().Close();
-    }
+    // Intentionally empty: do not acquire mutexes, touch stdio, or wait on threadpool timers under the OS loader lock.
+    // Logger flushes every line immediately, and ExitProcess reclaims OS resources cleanly.
     return TRUE;
 }

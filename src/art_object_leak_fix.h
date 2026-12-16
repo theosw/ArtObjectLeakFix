@@ -1,91 +1,124 @@
 #pragma once
 
 #include "common/matcher_utils.h"
+#include "common/skse_abi.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace aolf
 {
     struct ArtLeakConfig
     {
         bool enabled = true;
-        bool detachOrphanFix = true;
-        bool zombieMreCleanup = true;
-        bool playerFadeNodeDedup = true;
-        std::uint32_t duplicateThreshold = 4;
-        std::uint32_t pruneIntervalFrames = 256;
+        bool detachGuard = true;
+        bool stuckEffectCleanup = true;
+        bool dryRun = false;
+        std::uint32_t minDuplicates = 16;    // floor 4
+        std::uint32_t minAgeSeconds = 30;    // floor 5
+        std::uint32_t intervalSeconds = 30;  // floor 5
     };
 
-    // All offsets and vtable slots are dynamically verified/extracted from SkyrimSE.exe machine code.
+    // Dynamically extracted/verified offsets from SkyrimSE.exe machine code.
     struct ArtLeakOffsets
     {
         // ModelReferenceEffect / ReferenceEffect / BSTempEffect
         std::uint32_t mreLifetime = 0x10;
         std::uint32_t mreAge = 0x20;
+        std::uint32_t mreController = 0x30;
         std::uint32_t mreTarget = 0x38;
         std::uint32_t mreFinished = 0x40;
         std::uint32_t mreArtObject = 0xB8;
+        std::uint32_t mreHitEffectArtData = 0xC0;
         std::uint32_t mreArtObject3D = 0xC8;
         std::uint32_t mreFlags = 0xD0;
-        std::size_t mreGetTypeSlot = 0x2C;
         std::size_t mreDetachSlot = 0x3E;
 
-        // NiRefObject / NiObject / NiObjectNET / NiAVObject / NiNode
+        // NiRefObject / NiAVObject / NiNode (extracted from ModelReferenceEffect::DetachImpl)
         std::uint32_t niRefCount = 0x08;
-        std::uint32_t niName = 0x10;
         std::uint32_t niParent = 0x30;
         std::size_t niDeleteThisSlot = 1;
-        std::size_t niGetRttiSlot = 2;
-        std::size_t niAsNodeSlot = 3;
         std::size_t niDetachChild2Slot = 0x38;
-        std::size_t niDetachChildAt2Slot = 0x3A;
-        std::uint32_t niChildrenData = 0x118;
-        std::uint32_t niChildrenSize = 0x122;
 
-        // ProcessLists
+        // ProcessLists (extracted from ReferenceEffect::GetRTTI callers)
         std::uint32_t processListsData = 0x108;
         std::uint32_t processListsSize = 0x118;
         std::uint32_t processListsLock = 0x120;
-
-        // PlayerCharacter
-        std::size_t playerGet3D1Slot = 0x6F;
     };
 
     struct ArtLeakMatch
     {
-        // Part 1: ModelReferenceEffect::DetachImpl orphan detachment fix
+        // Part 1: ModelReferenceEffect::DetachImpl orphan detachment guard
         bool detachFound = false;
         const char* detachFailReason = nullptr;
+        bool usedDetachSiblingFallback = false;
         std::uintptr_t mreVtableRva = 0;
         std::uintptr_t mreDetachImplRva = 0;
 
-        // Part 2: ProcessLists zombie ModelReferenceEffect cleanup
-        bool zombieFound = false;
-        const char* zombieFailReason = nullptr;
+        // Part 2: ProcessLists stuck OwnedController ModelReferenceEffect cleanup
+        bool cleanupFound = false;
+        const char* cleanupFailReason = nullptr;
+        std::uintptr_t ownedControllerVtableRva = 0;
+        std::uintptr_t ownedCameraControllerVtableRva = 0;
+        std::uintptr_t isFinishedRva = 0;
         std::uintptr_t processListsPtrRva = 0;
         std::uintptr_t spinLockGuardCtorRva = 0;
-
-        // Part 3: Main::Draw + Player skeleton BSFadeNode deduplication
-        bool drawDedupFound = false;
-        const char* drawDedupFailReason = nullptr;
-        std::uintptr_t mainDrawRva = 0;
-        std::uintptr_t mainDrawCallSiteRva = 0;
-        bool usedMainDrawFallback = false;
-        std::uintptr_t playerSingletonRva = 0;
-        std::uintptr_t niRttiBSFadeNodeRva = 0;
 
         ArtLeakOffsets offsets{};
     };
 
-    // Pure structural matcher: zero hardcoded RVAs, fails closed per subsystem.
+    struct StuckCleanupParams
+    {
+        const void* mreVtable = nullptr;
+        const void* ownedControllerVtable = nullptr;
+        const void* ownedCameraControllerVtable = nullptr;
+        std::uint32_t minDuplicates = 16;
+        float minAgeSeconds = 30.0f;
+        bool dryRun = false;
+    };
+
+    struct StuckGroupReport
+    {
+        std::uint32_t target = 0;
+        const void* artObj = nullptr;
+        std::uint32_t matchedCount = 0;
+        std::uint32_t markedCount = 0;
+        float youngestAge = 0.0f;
+        float oldestAge = 0.0f;
+    };
+
+    struct DiagnosticGroupReport
+    {
+        std::uint32_t target = 0;
+        const void* artObj = nullptr;
+        std::uint32_t totalActiveCount = 0;
+        std::uint32_t ownedCtrlCount = 0;
+        std::uint32_t infiniteLifetimeCount = 0;
+        std::uint32_t ageQualifiedCount = 0;
+        const void* sampleCtrlVtable = nullptr;
+        float sampleLifetime = 0.0f;
+        float minAge = 0.0f;
+        float maxAge = 0.0f;
+        std::uint32_t sampleFlags = 0;
+    };
+
+    // Parses ArtObjectLeakFix.ini with strict signed clamping and disable-only legacy 1.0.0 key handling.
+    ArtLeakConfig LoadConfigFromIni(const std::wstring& iniPath, bool logLegacyNotices = true);
+
+    // Pure structural matcher: zero hardcoded RVAs, fails closed independently per subsystem.
     ArtLeakMatch FindAndVerifyArtLeakFix(const match::PeImageView& img);
 
     // Runtime lifecycle hooks (called from entry.cpp).
-    bool InstallLoadTime(const match::PeImageView& img, const ArtLeakConfig& cfg);
-    bool InstallDeferred(const ArtLeakConfig& cfg);
-    void ArmPostLoadPrune() noexcept;
+    void DiscoverLoadTime(
+        const match::PeImageView& img,
+        const ArtLeakConfig& cfg,
+        const skse::SKSETaskInterface* taskIface);
+    bool InstallPostLoad();
+    bool StartCleanupScheduler();
+    void OnPreLoadGame() noexcept;
+    void OnGameLoaded() noexcept;
     void LogSummary(const char* phase);
 
     // Pure core helpers exposed directly for deterministic unit testing.
@@ -96,21 +129,20 @@ namespace aolf
         MreDetachFn_t origDetach,
         const ArtLeakOffsets& off,
         std::atomic<std::uint64_t>* callsOut,
-        std::atomic<std::uint64_t>* forcedOut) noexcept;
+        std::atomic<std::uint64_t>* forcedOut,
+        bool logFirstFew = false) noexcept;
 
-    std::uint64_t MarkDuplicateZombieMREs(
+    // Lock-friendly, allocation-free, log-free core scan.
+    // Callers acquire ProcessLists::magicEffectsLock, call this, release the lock, then log reports.
+    std::uint64_t MarkStuckOwnedMREs(
         void* const* entries,
         std::uint32_t count,
-        std::uint32_t duplicateThreshold,
+        const StuckCleanupParams& params,
         const ArtLeakOffsets& off,
-        bool logDetails);
-
-    void PruneDuplicateFadeNodesRec(
-        void* obj,
-        int depth,
-        std::uint32_t duplicateThreshold,
-        const void* expectedFadeNodeRtti,
-        const ArtLeakOffsets& off,
-        std::uint64_t& prunedOut,
-        bool logDetails);
+        StuckGroupReport* outReports,
+        std::size_t maxReports,
+        std::size_t* outReportCount,
+        DiagnosticGroupReport* outDiag = nullptr,
+        std::size_t maxDiag = 0,
+        std::size_t* outDiagCount = nullptr) noexcept;
 }  // namespace aolf

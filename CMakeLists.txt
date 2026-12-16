@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ArtObjectLeakFix VERSION 1.0.0 LANGUAGES CXX)
+project(ArtObjectLeakFix VERSION 1.0.1 LANGUAGES CXX)
 
 option(AOLF_BUILD_TESTS "Build automated C++ unit and real-binary matcher tests" ON)
 

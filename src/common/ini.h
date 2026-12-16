@@ -4,6 +4,12 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <cwctype>
+#include <optional>
 #include <string>
 
 namespace aolf::ini
@@ -42,13 +48,82 @@ namespace aolf::ini
         return buf + L"\\Data\\SKSE\\Plugins\\" + iniFileName;
     }
 
-    inline int ReadInt(const std::wstring& path, const wchar_t* section, const wchar_t* key, int defaultValue)
+    inline std::optional<std::wstring> TryReadRaw(const std::wstring& path, const wchar_t* section, const wchar_t* key)
     {
-        return static_cast<int>(GetPrivateProfileIntW(section, key, defaultValue, path.c_str()));
+        static constexpr wchar_t kSentinel[] = L"\x01__AOLF_MISSING__\x01";
+        wchar_t buf[256]{};
+        const DWORD n = GetPrivateProfileStringW(
+            section, key, kSentinel, buf, static_cast<DWORD>(std::size(buf)), path.c_str());
+        if (n == 0) return std::wstring{};
+        std::wstring s(buf, n);
+        if (s == kSentinel) return std::nullopt;
+
+        // Strip trailing inline comment starting with ';' or '#' and trim whitespace.
+        const std::size_t commentPos = s.find_first_of(L";#");
+        if (commentPos != std::wstring::npos) {
+            s.resize(commentPos);
+        }
+        std::size_t start = 0;
+        while (start < s.size() && std::iswspace(s[start])) ++start;
+        std::size_t end = s.size();
+        while (end > start && std::iswspace(s[end - 1])) --end;
+        return s.substr(start, end - start);
+    }
+
+    inline bool HasKey(const std::wstring& path, const wchar_t* section, const wchar_t* key)
+    {
+        return TryReadRaw(path, section, key).has_value();
+    }
+
+    // Strict signed integer parser: rejects empty, negative (when minVal >= 0), trailing garbage,
+    // or overflow values back to defaultValue, then clamps to [minVal, maxVal].
+    inline std::int64_t ReadClampedInt(
+        const std::wstring& path,
+        const wchar_t* section,
+        const wchar_t* key,
+        std::int64_t defaultValue,
+        std::int64_t minVal,
+        std::int64_t maxVal,
+        bool* outValidPresent = nullptr)
+    {
+        if (outValidPresent) *outValidPresent = false;
+        const auto raw = TryReadRaw(path, section, key);
+        if (!raw || raw->empty()) return std::clamp(defaultValue, minVal, maxVal);
+
+        errno = 0;
+        wchar_t* endPtr = nullptr;
+        const long long parsed = std::wcstoll(raw->c_str(), &endPtr, 10);
+        if (errno == ERANGE || endPtr == raw->c_str() || *endPtr != L'\0') {
+            return std::clamp(defaultValue, minVal, maxVal);
+        }
+        if (parsed < 0 && minVal >= 0) {
+            return std::clamp(defaultValue, minVal, maxVal);
+        }
+        if (outValidPresent) *outValidPresent = true;
+        return std::clamp<std::int64_t>(parsed, minVal, maxVal);
+    }
+
+    inline std::optional<bool> TryReadBool(const std::wstring& path, const wchar_t* section, const wchar_t* key)
+    {
+        const auto raw = TryReadRaw(path, section, key);
+        if (!raw || raw->empty()) return std::nullopt;
+
+        std::wstring lower = *raw;
+        for (wchar_t& c : lower) c = static_cast<wchar_t>(std::towlower(c));
+        if (lower == L"true" || lower == L"yes" || lower == L"on") return true;
+        if (lower == L"false" || lower == L"no" || lower == L"off") return false;
+
+        errno = 0;
+        wchar_t* endPtr = nullptr;
+        const long long parsed = std::wcstoll(lower.c_str(), &endPtr, 10);
+        if (errno == ERANGE || endPtr == lower.c_str() || *endPtr != L'\0') {
+            return std::nullopt;
+        }
+        return parsed != 0;
     }
 
     inline bool ReadBool(const std::wstring& path, const wchar_t* section, const wchar_t* key, bool defaultValue)
     {
-        return ReadInt(path, section, key, defaultValue ? 1 : 0) != 0;
+        return TryReadBool(path, section, key).value_or(defaultValue);
     }
 }  // namespace aolf::ini

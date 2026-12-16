@@ -1,9 +1,15 @@
 #include "art_object_leak_fix.h"
+#include "common/detour.h"
+#include "common/skse_abi.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 namespace
@@ -19,17 +25,7 @@ namespace
     }
 #define EXPECT(x) Check((x), #x, __LINE__)
 
-    // ---- Mock NiObject / NiNode / BSFadeNode / ModelReferenceEffect layouts matching ArtLeakOffsets ----
-    struct MockNiRtti
-    {
-        const char* name = nullptr;
-        const MockNiRtti* parent = nullptr;
-    };
-
-    const MockNiRtti kRttiFadeNode{ "BSFadeNode", nullptr };
-    const MockNiRtti kRttiNiNode{ "NiNode", nullptr };
-    const MockNiRtti kRttiTriShape{ "BSTriShape", nullptr };
-
+    // ---- Mock NiAVObject / NiNode layout matching ArtLeakOffsets ----
     struct MockNode
     {
         void** vtable = nullptr;
@@ -38,48 +34,18 @@ namespace
         const char* name = nullptr;
         std::uint8_t pad18[0x18]{};
         MockNode* parent = nullptr;
-        std::uint8_t pad38[0xE0]{};
-        void** childrenData = nullptr;
-        std::uint16_t capacity = 0;
-        std::uint16_t childrenSize = 0;
-        std::uint32_t pad124 = 0;
 
-        // Test bookkeeping (past real NiNode fields)
-        const MockNiRtti* rtti = nullptr;
-        bool isNode = true;
         int deleteCalls = 0;
         int detachChild2Calls = 0;
-        std::vector<void*> storage;
-
-        void SyncChildren()
-        {
-            childrenData = storage.empty() ? nullptr : storage.data();
-            capacity = static_cast<std::uint16_t>(storage.size());
-            childrenSize = static_cast<std::uint16_t>(storage.size());
-        }
+        std::vector<void*> children;
     };
 
     static_assert(offsetof(MockNode, refCount) == 0x08);
-    static_assert(offsetof(MockNode, name) == 0x10);
     static_assert(offsetof(MockNode, parent) == 0x30);
-    static_assert(offsetof(MockNode, childrenData) == 0x118);
-    static_assert(offsetof(MockNode, childrenSize) == 0x122);
 
     void MockDeleteThis(void* obj)
     {
-        auto* n = static_cast<MockNode*>(obj);
-        n->deleteCalls++;
-    }
-
-    const void* MockGetRtti(void* obj)
-    {
-        return static_cast<MockNode*>(obj)->rtti;
-    }
-
-    void* MockAsNode(void* obj)
-    {
-        auto* n = static_cast<MockNode*>(obj);
-        return n->isNode ? n : nullptr;
+        static_cast<MockNode*>(obj)->deleteCalls++;
     }
 
     void MockDetachChild2(void* parentObj, void* childObj)
@@ -87,7 +53,7 @@ namespace
         auto* p = static_cast<MockNode*>(parentObj);
         auto* c = static_cast<MockNode*>(childObj);
         p->detachChild2Calls++;
-        for (void*& slot : p->storage) {
+        for (void*& slot : p->children) {
             if (slot == c) {
                 slot = nullptr;
                 c->parent = nullptr;
@@ -97,71 +63,56 @@ namespace
         }
     }
 
-    void MockDetachChildAt2(void* parentObj, std::uint32_t idx)
-    {
-        auto* p = static_cast<MockNode*>(parentObj);
-        if (idx >= p->storage.size() || !p->storage[idx]) return;
-        auto* c = static_cast<MockNode*>(p->storage[idx]);
-        p->storage[idx] = nullptr;
-        c->parent = nullptr;
-        if (InterlockedDecrement(reinterpret_cast<volatile LONG*>(&c->refCount)) == 0) {
-            MockDeleteThis(c);
-        }
-    }
-
     void* g_mockNodeVtable[0x40]{};
 
     void InitMockNodeVtable()
     {
         g_mockNodeVtable[1] = reinterpret_cast<void*>(&MockDeleteThis);
-        g_mockNodeVtable[2] = reinterpret_cast<void*>(&MockGetRtti);
-        g_mockNodeVtable[3] = reinterpret_cast<void*>(&MockAsNode);
         g_mockNodeVtable[0x38] = reinterpret_cast<void*>(&MockDetachChild2);
-        g_mockNodeVtable[0x3A] = reinterpret_cast<void*>(&MockDetachChildAt2);
     }
+
+    // ---- Mock controllers & ModelReferenceEffect layout matching ArtLeakOffsets ----
+    void* g_mockMreVtable[0x40]{};
+    void* g_mockSubMreVtable[0x40]{};
+    void* g_ownedCtrlVtable[4]{};
+    void* g_ownedCamCtrlVtable[4]{};
+    void* g_spellCtrlVtable[4]{};
+
+    struct MockController
+    {
+        void** vtable = nullptr;
+    };
 
     struct MockMre
     {
         void** vtable = nullptr;
         std::uint8_t pad08[0x08]{};
-        float lifetime = 1.2f;
+        float lifetime = -1.0f;
         std::uint8_t pad14[0x0C]{};
-        float age = 0.0f;
-        std::uint8_t pad24[0x14]{};
+        float age = 60.0f;
+        std::uint8_t pad24[0x0C]{};
+        void* controller = nullptr;
         std::uint32_t target = 0;
         std::uint32_t pad3C = 0;
         std::uint8_t finished = 0;
         std::uint8_t pad41[0x77]{};
         void* artObject = nullptr;
-        void* padC0 = nullptr;
+        void* hitEffectArtData = nullptr;
         void* artObject3D = nullptr;
         std::uint32_t flags = 0;
         std::uint32_t padD4 = 0;
-
-        std::uint32_t tempEffectType = 9u;
     };
 
     static_assert(offsetof(MockMre, lifetime) == 0x10);
     static_assert(offsetof(MockMre, age) == 0x20);
+    static_assert(offsetof(MockMre, controller) == 0x30);
     static_assert(offsetof(MockMre, target) == 0x38);
     static_assert(offsetof(MockMre, finished) == 0x40);
     static_assert(offsetof(MockMre, artObject) == 0xB8);
+    static_assert(offsetof(MockMre, hitEffectArtData) == 0xC0);
     static_assert(offsetof(MockMre, artObject3D) == 0xC8);
     static_assert(offsetof(MockMre, flags) == 0xD0);
 
-    std::uint32_t MockMreGetType(void* obj)
-    {
-        return static_cast<MockMre*>(obj)->tempEffectType;
-    }
-
-    void* g_mockMreVtable[0x40]{};
-
-    void InitMockMreVtable()
-    {
-        g_mockMreVtable[0x2C] = reinterpret_cast<void*>(&MockMreGetType);
-    }
-
-    // Simulates vanilla DetachImpl that properly detaches art3D.
     void VanillaCleanDetach(void* mreObj)
     {
         auto* m = static_cast<MockMre*>(mreObj);
@@ -176,20 +127,32 @@ namespace
         }
     }
 
-    // Simulates buggy vanilla DetachImpl (flags & 1) that forgets to detach art3D from parent.
     void VanillaBuggyDetach(void* mreObj)
     {
         auto* m = static_cast<MockMre*>(mreObj);
         auto* art = static_cast<MockNode*>(m->artObject3D);
         if (!art) return;
-        // Parent still holds a reference (refCount >= 1 after MRE releases its own ref).
         m->artObject3D = nullptr;
         if (InterlockedDecrement(reinterpret_cast<volatile LONG*>(&art->refCount)) == 0) {
             MockDeleteThis(art);
         }
     }
 
-    void TestPart1DetachOrphanFix()
+    void DummyHookFn(void*) {}
+
+    aolf::StuckCleanupParams MakeDefaultParams()
+    {
+        aolf::StuckCleanupParams p{};
+        p.mreVtable = g_mockMreVtable;
+        p.ownedControllerVtable = g_ownedCtrlVtable;
+        p.ownedCameraControllerVtable = g_ownedCamCtrlVtable;
+        p.minDuplicates = 16;
+        p.minAgeSeconds = 30.0f;
+        p.dryRun = false;
+        return p;
+    }
+
+    void TestPart1DetachGuard()
     {
         const aolf::ArtLeakOffsets off{};
 
@@ -200,9 +163,8 @@ namespace
             MockNode art{};
             art.vtable = g_mockNodeVtable;
             art.parent = &parent;
-            art.refCount = 2;  // 1 held by parent, 1 held by MRE
-            parent.storage.push_back(&art);
-            parent.SyncChildren();
+            art.refCount = 2;
+            parent.children.push_back(&art);
 
             MockMre mre{};
             mre.vtable = g_mockMreVtable;
@@ -210,7 +172,7 @@ namespace
 
             std::atomic<std::uint64_t> calls{ 0 };
             std::atomic<std::uint64_t> forced{ 0 };
-            aolf::ExecuteDetachOrphanFix(&mre, &VanillaCleanDetach, off, &calls, &forced);
+            aolf::ExecuteDetachOrphanFix(&mre, &VanillaCleanDetach, off, &calls, &forced, false);
 
             EXPECT(calls.load() == 1);
             EXPECT(forced.load() == 0);
@@ -221,16 +183,15 @@ namespace
             EXPECT(parent.detachChild2Calls == 1);
         }
 
-        // Case 2: Buggy vanilla detach leaves art3D attached -> hook detaches orphan and deletes cleanly.
+        // Case 2: Vanilla detach leaves art3D attached -> guard detaches and frees cleanly.
         {
             MockNode parent{};
             parent.vtable = g_mockNodeVtable;
             MockNode art{};
             art.vtable = g_mockNodeVtable;
             art.parent = &parent;
-            art.refCount = 2;  // 1 held by parent, 1 held by MRE
-            parent.storage.push_back(&art);
-            parent.SyncChildren();
+            art.refCount = 2;
+            parent.children.push_back(&art);
 
             MockMre mre{};
             mre.vtable = g_mockMreVtable;
@@ -239,28 +200,25 @@ namespace
 
             std::atomic<std::uint64_t> calls{ 0 };
             std::atomic<std::uint64_t> forced{ 0 };
-            aolf::ExecuteDetachOrphanFix(&mre, &VanillaBuggyDetach, off, &calls, &forced);
+            aolf::ExecuteDetachOrphanFix(&mre, &VanillaBuggyDetach, off, &calls, &forced, false);
 
             EXPECT(calls.load() == 1);
             EXPECT(forced.load() == 1);
-            EXPECT(mre.artObject3D == nullptr);
             EXPECT(art.parent == nullptr);
-            EXPECT(parent.storage[0] == nullptr);
+            EXPECT(parent.children[0] == nullptr);
             EXPECT(art.refCount == 0);
             EXPECT(art.deleteCalls == 1);
-            EXPECT(parent.detachChild2Calls == 1);
         }
 
-        // Case 3: External holder retains a ref -> orphan detached, NOT prematurely deleted.
+        // Case 3: External holder retains a ref -> detached, not prematurely deleted.
         {
             MockNode parent{};
             parent.vtable = g_mockNodeVtable;
             MockNode art{};
             art.vtable = g_mockNodeVtable;
             art.parent = &parent;
-            art.refCount = 3;  // parent + MRE + external
-            parent.storage.push_back(&art);
-            parent.SyncChildren();
+            art.refCount = 3;
+            parent.children.push_back(&art);
 
             MockMre mre{};
             mre.vtable = g_mockMreVtable;
@@ -268,7 +226,7 @@ namespace
 
             std::atomic<std::uint64_t> calls{ 0 };
             std::atomic<std::uint64_t> forced{ 0 };
-            aolf::ExecuteDetachOrphanFix(&mre, &VanillaBuggyDetach, off, &calls, &forced);
+            aolf::ExecuteDetachOrphanFix(&mre, &VanillaBuggyDetach, off, &calls, &forced, false);
 
             EXPECT(forced.load() == 1);
             EXPECT(art.parent == nullptr);
@@ -280,177 +238,357 @@ namespace
         {
             MockMre mre{};
             mre.vtable = g_mockMreVtable;
-            mre.artObject3D = nullptr;
             std::atomic<std::uint64_t> calls{ 0 };
             std::atomic<std::uint64_t> forced{ 0 };
-            aolf::ExecuteDetachOrphanFix(&mre, &VanillaBuggyDetach, off, &calls, &forced);
+            aolf::ExecuteDetachOrphanFix(&mre, &VanillaBuggyDetach, off, &calls, &forced, false);
             EXPECT(calls.load() == 1);
             EXPECT(forced.load() == 0);
         }
     }
 
-    void TestPart2ZombieMreCleanup()
+    void TestVtableChainingValidation()
+    {
+        // Foreign VirtualAlloc'd executable stub (simulates a trampoline/thunk outside any PE module).
+        void* execStub = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        EXPECT(execStub != nullptr);
+        if (execStub) {
+            static_cast<std::uint8_t*>(execStub)[0] = 0xC3;  // ret
+            FlushInstructionCache(GetCurrentProcess(), execStub, 1);
+
+            EXPECT(aolf::pe::IsExecutableForeignTarget(execStub, reinterpret_cast<const void*>(&DummyHookFn)));
+
+            // PatchVtableSlotAtomic chains cleanly when slot already holds foreign executable trampoline.
+            void* fakeVtable[4]{};
+            fakeVtable[2] = execStub;
+            aolf::MreDetachFn_t orig = nullptr;
+            const bool ok = aolf::hook::PatchVtableSlotAtomic(
+                "TestChain",
+                reinterpret_cast<std::uintptr_t>(fakeVtable),
+                2,
+                0x1405C8C60ull,  // expected vanilla != current foreign stub
+                &DummyHookFn,
+                orig,
+                true);
+            EXPECT(ok);
+            EXPECT(orig == reinterpret_cast<aolf::MreDetachFn_t>(execStub));
+            EXPECT(fakeVtable[2] == reinterpret_cast<void*>(&DummyHookFn));
+
+            VirtualFree(execStub, 0, MEM_RELEASE);
+        }
+
+        // Non-executable data page must be rejected by IsExecutableForeignTarget and PatchVtableSlotAtomic.
+        void* dataPage = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        EXPECT(dataPage != nullptr);
+        if (dataPage) {
+            EXPECT(!aolf::pe::IsExecutableForeignTarget(dataPage, reinterpret_cast<const void*>(&DummyHookFn)));
+
+            void* fakeVtable[4]{};
+            fakeVtable[2] = dataPage;
+            aolf::MreDetachFn_t orig = nullptr;
+            const bool ok = aolf::hook::PatchVtableSlotAtomic(
+                "TestRejectNonExec",
+                reinterpret_cast<std::uintptr_t>(fakeVtable),
+                2,
+                0x1405C8C60ull,
+                &DummyHookFn,
+                orig,
+                true);
+            EXPECT(!ok);
+            EXPECT(orig == nullptr);
+            EXPECT(fakeVtable[2] == dataPage);
+
+            VirtualFree(dataPage, 0, MEM_RELEASE);
+        }
+
+        // Address inside our own module must be rejected as a foreign chain target.
+        EXPECT(!aolf::pe::IsExecutableForeignTarget(
+            reinterpret_cast<const void*>(&VanillaCleanDetach),
+            reinterpret_cast<const void*>(&DummyHookFn)));
+    }
+
+    void TestPart2PredicatesInIsolation()
     {
         const aolf::ArtLeakOffsets off{};
+        const auto params = MakeDefaultParams();
+        MockController ownedCtrl{ g_ownedCtrlVtable };
+        MockController ownedCamCtrl{ g_ownedCamCtrlVtable };
+        MockController spellCtrl{ g_spellCtrlVtable };
         int artA = 1;
-        int artB = 2;
 
-        // 6 leaked copies of (target=0x14, artA)
-        // 3 legitimate copies of (target=0x14, artB) -> below threshold=4, must stay untouched
-        // 2 copies of non-kRefModel (type=7) -> must stay untouched
-        // 1 already-finished copy of (target=0x14, artA) -> must not be double-counted
-        std::vector<MockMre> pool(12);
-        std::vector<void*> entries;
+        auto makePool = [&](std::size_t n) {
+            std::vector<MockMre> pool(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                pool[i].vtable = g_mockMreVtable;
+                pool[i].controller = &ownedCtrl;
+                pool[i].target = 0x14;
+                pool[i].artObject = &artA;
+                pool[i].lifetime = -1.0f;
+                pool[i].age = 40.0f + static_cast<float>(i);
+                pool[i].finished = 0;
+                pool[i].flags = 1;
+            }
+            return pool;
+        };
 
-        for (int i = 0; i < 6; ++i) {
-            pool[i].vtable = g_mockMreVtable;
-            pool[i].target = 0x14;
-            pool[i].artObject = &artA;
-            pool[i].lifetime = 1.2f;
-            pool[i].age = 0.5f;
-            entries.push_back(&pool[i]);
+        auto ptrsOf = [](std::vector<MockMre>& pool) {
+            std::vector<void*> out;
+            out.reserve(pool.size());
+            for (auto& m : pool) out.push_back(&m);
+            return out;
+        };
+
+        // 1. Happy path: 18 stuck OwnedController copies; youngest age placed at index 3 (NOT last index!).
+        //    Verifies youngest by age is kept and ONLY `finished` is written.
+        {
+            auto pool = makePool(18);
+            pool[3].age = 31.5f;  // youngest qualifying age, NOT at end of array
+            pool[17].age = 120.0f;
+            auto entries = ptrsOf(pool);
+
+            aolf::StuckGroupReport reports[4]{};
+            std::size_t reportCount = 0;
+            const std::uint64_t marked = aolf::MarkStuckOwnedMREs(
+                entries.data(), static_cast<std::uint32_t>(entries.size()),
+                params, off, reports, 4, &reportCount);
+
+            EXPECT(marked == 17);
+            EXPECT(reportCount == 1);
+            EXPECT(reports[0].matchedCount == 18);
+            EXPECT(reports[0].markedCount == 17);
+            EXPECT(reports[0].youngestAge == 31.5f);
+            EXPECT(reports[0].oldestAge == 120.0f);
+
+            for (std::size_t i = 0; i < pool.size(); ++i) {
+                if (i == 3) {
+                    EXPECT(pool[i].finished == 0);
+                } else {
+                    EXPECT(pool[i].finished == 1);
+                }
+                // Only `finished` may be written; flags, lifetime, age stay untouched!
+                EXPECT(pool[i].flags == 1);
+                EXPECT(pool[i].lifetime == -1.0f);
+            }
+            EXPECT(pool[17].age == 120.0f);
         }
-        // Already finished copy (should be ignored)
-        pool[6].vtable = g_mockMreVtable;
-        pool[6].target = 0x14;
-        pool[6].artObject = &artA;
-        pool[6].finished = 1;
-        pool[6].flags = 8;
-        entries.push_back(&pool[6]);
 
-        // 3 copies of artB (below threshold 4 -> safe for dual-wield / dual-cast)
-        for (int i = 7; i < 10; ++i) {
-            pool[i].vtable = g_mockMreVtable;
-            pool[i].target = 0x14;
-            pool[i].artObject = &artB;
-            pool[i].lifetime = -1.0f;
-            entries.push_back(&pool[i]);
+        // 2. OwnedCameraEffectController also qualifies.
+        {
+            auto pool = makePool(16);
+            for (auto& m : pool) m.controller = &ownedCamCtrl;
+            auto entries = ptrsOf(pool);
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 16, params, off, nullptr, 0, nullptr) == 15);
         }
-        // Non-kRefModel entries
-        for (int i = 10; i < 12; ++i) {
-            pool[i].vtable = g_mockMreVtable;
-            pool[i].tempEffectType = 7;
-            pool[i].target = 0x14;
-            pool[i].artObject = &artA;
-            entries.push_back(&pool[i]);
-        }
-        entries.push_back(nullptr);
 
-        const std::uint64_t killed = aolf::MarkDuplicateZombieMREs(
-            entries.data(), static_cast<std::uint32_t>(entries.size()), 4u, off, false);
-
-        EXPECT(killed == 5);
-        for (int i = 0; i < 5; ++i) {
-            EXPECT(pool[i].finished == 1);
-            EXPECT((pool[i].flags & 8u) != 0);
-            EXPECT(pool[i].lifetime == 0.0f);
-            EXPECT(pool[i].age == 9999.0f);
+        // 3. Wrong controller class (spell/active magic effect) -> 0 marked.
+        {
+            auto pool = makePool(20);
+            for (auto& m : pool) m.controller = &spellCtrl;
+            auto entries = ptrsOf(pool);
+            aolf::DiagnosticGroupReport diag[4]{};
+            std::size_t diagCount = 0;
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 20, params, off, nullptr, 0, nullptr, diag, 4, &diagCount) == 0);
+            EXPECT(diagCount == 1);
+            EXPECT(diag[0].totalActiveCount == 20);
+            EXPECT(diag[0].ownedCtrlCount == 0);
+            for (const auto& m : pool) EXPECT(m.finished == 0);
         }
-        // Newest copy (index 5) preserved alive!
-        EXPECT(pool[5].finished == 0);
-        EXPECT((pool[5].flags & 8u) == 0);
-        EXPECT(pool[5].lifetime == 1.2f);
 
-        // artB copies (3 < threshold 4) untouched!
-        for (int i = 7; i < 10; ++i) {
-            EXPECT(pool[i].finished == 0);
-            EXPECT(pool[i].lifetime == -1.0f);
+        // 4. Null controller -> 0 marked.
+        {
+            auto pool = makePool(20);
+            for (auto& m : pool) m.controller = nullptr;
+            auto entries = ptrsOf(pool);
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 20, params, off, nullptr, 0, nullptr) == 0);
         }
-        // Non-kRefModel untouched!
-        for (int i = 10; i < 12; ++i) {
-            EXPECT(pool[i].finished == 0);
+
+        // 5. Finite lifetime (0.0f, 1.2f, 999.0f, NaN) -> 0 marked.
+        {
+            auto pool = makePool(20);
+            for (std::size_t i = 0; i < 20; ++i) {
+                pool[i].lifetime = (i == 0) ? 0.0f : (i == 1 ? std::numeric_limits<float>::quiet_NaN() : 1.2f);
+            }
+            auto entries = ptrsOf(pool);
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 20, params, off, nullptr, 0, nullptr) == 0);
+        }
+
+        // 6. Age below MinAgeSeconds (29.9f, 0.0f, NaN) -> 0 marked.
+        {
+            auto pool = makePool(20);
+            for (std::size_t i = 0; i < 20; ++i) {
+                pool[i].age = (i == 0) ? std::numeric_limits<float>::quiet_NaN() : 29.9f;
+            }
+            auto entries = ptrsOf(pool);
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 20, params, off, nullptr, 0, nullptr) == 0);
+        }
+
+        // 7. Count below threshold (15 < 16) -> 0 marked.
+        {
+            auto pool = makePool(15);
+            auto entries = ptrsOf(pool);
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 15, params, off, nullptr, 0, nullptr) == 0);
+        }
+
+        // 8. Different targets (10 on 0x14, 10 on 0x20) -> 0 marked.
+        {
+            auto pool = makePool(20);
+            for (std::size_t i = 10; i < 20; ++i) pool[i].target = 0x20;
+            auto entries = ptrsOf(pool);
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 20, params, off, nullptr, 0, nullptr) == 0);
+        }
+
+        // 9. Subclass vtable (not exact ModelReferenceEffect vtable) -> 0 marked.
+        {
+            auto pool = makePool(20);
+            for (auto& m : pool) m.vtable = g_mockSubMreVtable;
+            auto entries = ptrsOf(pool);
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 20, params, off, nullptr, 0, nullptr) == 0);
+        }
+
+        // 10. Already ending (flags & 4) or finished (finished == 1 or flags & 8) -> ignored.
+        {
+            auto pool = makePool(20);
+            for (std::size_t i = 0; i < 6; ++i) pool[i].flags |= 4u;  // ending -> only 14 eligible (< 16)
+            auto entries = ptrsOf(pool);
+            EXPECT(aolf::MarkStuckOwnedMREs(entries.data(), 20, params, off, nullptr, 0, nullptr) == 0);
+        }
+
+        // 11. DryRun reports exact count without mutating any entry.
+        {
+            auto pool = makePool(17);
+            auto entries = ptrsOf(pool);
+            auto dryParams = params;
+            dryParams.dryRun = true;
+            aolf::StuckGroupReport reports[2]{};
+            std::size_t reportCount = 0;
+            const std::uint64_t wouldMark = aolf::MarkStuckOwnedMREs(
+                entries.data(), 17, dryParams, off, reports, 2, &reportCount);
+            EXPECT(wouldMark == 16);
+            EXPECT(reportCount == 1);
+            EXPECT(reports[0].markedCount == 16);
+            for (const auto& m : pool) EXPECT(m.finished == 0);
         }
     }
 
-    void TestPart3FadeNodeDedup()
+    void TestIniClampingAndLegacyKeys()
     {
-        const aolf::ArtLeakOffsets off{};
-        const char* kColdBreathName = "coldbreath.nif";
-        const char* kOtherArtName = "spellglow.nif";
-        const char* kHeadName = "NPC Head [Head]";
+        const auto tmpDir = std::filesystem::temp_directory_path();
+        const auto iniPath = tmpDir / L"aolf_unit_test_config.ini";
 
-        MockNode root{};
-        root.vtable = g_mockNodeVtable;
-        root.rtti = &kRttiNiNode;
-        root.name = "1stPerson";
+        auto writeIni = [&](const char* content) {
+            std::ofstream f(iniPath, std::ios::binary | std::ios::trunc);
+            f << content;
+        };
 
-        MockNode head{};
-        head.vtable = g_mockNodeVtable;
-        head.rtti = &kRttiNiNode;
-        head.name = kHeadName;
-        head.parent = &root;
-        root.storage.push_back(&head);
-        root.SyncChildren();
-
-        // Attach 8 leaked coldbreath.nif BSFadeNodes, 3 spellglow.nif BSFadeNodes, and 5 BSTriShapes with same name.
-        std::vector<MockNode> breathNodes(8);
-        std::vector<MockNode> glowNodes(3);
-        std::vector<MockNode> shapes(5);
-
-        for (auto& n : breathNodes) {
-            n.vtable = g_mockNodeVtable;
-            n.rtti = &kRttiFadeNode;
-            n.name = kColdBreathName;
-            n.parent = &head;
-            n.refCount = 1;
-            head.storage.push_back(&n);
-        }
-        for (auto& n : glowNodes) {
-            n.vtable = g_mockNodeVtable;
-            n.rtti = &kRttiFadeNode;
-            n.name = kOtherArtName;
-            n.parent = &head;
-            n.refCount = 1;
-            head.storage.push_back(&n);
-        }
-        for (auto& s : shapes) {
-            s.vtable = g_mockNodeVtable;
-            s.rtti = &kRttiTriShape;
-            s.isNode = false;
-            s.name = kColdBreathName;  // same name, NOT a BSFadeNode -> must never be pruned
-            s.parent = &head;
-            s.refCount = 1;
-            head.storage.push_back(&s);
-        }
-        head.SyncChildren();
-
-        std::uint64_t pruned = 0;
-        aolf::PruneDuplicateFadeNodesRec(&root, 0, 4u, &kRttiFadeNode, off, pruned, false);
-
-        EXPECT(pruned == 7);
-        for (int i = 0; i < 7; ++i) {
-            EXPECT(breathNodes[i].parent == nullptr);
-            EXPECT(breathNodes[i].deleteCalls == 1);
-        }
-        // Newest coldbreath.nif kept alive
-        EXPECT(breathNodes[7].parent == &head);
-        EXPECT(breathNodes[7].deleteCalls == 0);
-        // 3 spellglow.nif (< threshold 4) kept alive
-        for (const auto& n : glowNodes) {
-            EXPECT(n.parent == &head);
-            EXPECT(n.deleteCalls == 0);
-        }
-        // 5 non-BSFadeNode shapes untouched
-        for (const auto& s : shapes) {
-            EXPECT(s.parent == &head);
-            EXPECT(s.deleteCalls == 0);
+        // 1. Missing INI -> safe defaults.
+        std::filesystem::remove(iniPath);
+        {
+            const auto cfg = aolf::LoadConfigFromIni(iniPath.wstring(), false);
+            EXPECT(cfg.enabled);
+            EXPECT(cfg.detachGuard);
+            EXPECT(cfg.stuckEffectCleanup);
+            EXPECT(!cfg.dryRun);
+            EXPECT(cfg.minDuplicates == 16);
+            EXPECT(cfg.minAgeSeconds == 30);
+            EXPECT(cfg.intervalSeconds == 30);
         }
 
-        // Second pass should prune 0 (idempotent).
-        std::uint64_t pruned2 = 0;
-        aolf::PruneDuplicateFadeNodesRec(&root, 0, 4u, nullptr, off, pruned2, false);
-        EXPECT(pruned2 == 0);
+        // 2. Negative, garbage, and overflow values fall back to safe defaults (never wrap to floors).
+        writeIni(
+            "[StuckEffectCleanup]\n"
+            "MinDuplicates=-1\n"
+            "MinAgeSeconds=999999999999999999999999\n"
+            "IntervalSeconds=15sec\n");
+        {
+            const auto cfg = aolf::LoadConfigFromIni(iniPath.wstring(), false);
+            EXPECT(cfg.minDuplicates == 16);
+            EXPECT(cfg.minAgeSeconds == 30);
+            EXPECT(cfg.intervalSeconds == 30);
+        }
+
+        // 3. Valid small positive values clamp cleanly to floors (4, 5, 5).
+        writeIni(
+            "[StuckEffectCleanup]\n"
+            "DryRun=1\n"
+            "MinDuplicates=1\n"
+            "MinAgeSeconds=2\n"
+            "IntervalSeconds=0\n");
+        {
+            const auto cfg = aolf::LoadConfigFromIni(iniPath.wstring(), false);
+            EXPECT(cfg.dryRun);
+            EXPECT(cfg.minDuplicates == 4);
+            EXPECT(cfg.minAgeSeconds == 5);
+            EXPECT(cfg.intervalSeconds == 5);
+        }
+
+        // 4. Legacy 1.0.0 INI: disable-only keys disable; DuplicateThreshold=2 / PruneIntervalFrames=32 cannot loosen defaults.
+        writeIni(
+            "[General]\n"
+            "Enabled=1\n"
+            "DetachOrphanFix=0\n"
+            "ZombieMRECleanup=0\n"
+            "PlayerFadeNodeDedup=1\n"
+            "DuplicateThreshold=2\n"
+            "PruneIntervalFrames=32\n");
+        {
+            const auto cfg = aolf::LoadConfigFromIni(iniPath.wstring(), false);
+            EXPECT(cfg.enabled);
+            EXPECT(!cfg.detachGuard);
+            EXPECT(!cfg.stuckEffectCleanup);
+            EXPECT(cfg.minDuplicates == 16);
+            EXPECT(cfg.minAgeSeconds == 30);
+            EXPECT(cfg.intervalSeconds == 30);
+        }
+
+        // 5. Explicit new keys override legacy disable keys.
+        writeIni(
+            "[General]\n"
+            "DetachOrphanFix=0\n"
+            "DetachGuard=1\n"
+            "ZombieMRECleanup=0\n"
+            "[StuckEffectCleanup]\n"
+            "Enabled=1\n");
+        {
+            const auto cfg = aolf::LoadConfigFromIni(iniPath.wstring(), false);
+            EXPECT(cfg.detachGuard);
+            EXPECT(cfg.stuckEffectCleanup);
+        }
+
+        std::filesystem::remove(iniPath);
+    }
+
+    // Verifies TaskDelegate vtable slot order matches SKSE64 (vt[0] == Run, vt[1] == Dispose, no virtual dtor).
+    void TestTaskDelegateAbi()
+    {
+        struct TestTask final : public aolf::skse::TaskDelegate
+        {
+            int* runCount;
+            int* disposeCount;
+            TestTask(int* r, int* d) : runCount(r), disposeCount(d) {}
+            void Run() override { (*runCount)++; }
+            void Dispose() override { (*disposeCount)++; }
+        };
+
+        int runs = 0;
+        int disposes = 0;
+        TestTask task(&runs, &disposes);
+        auto** vt = *reinterpret_cast<void***>(&task);
+        using Fn_t = void (*)(void*);
+        reinterpret_cast<Fn_t>(vt[0])(&task);
+        reinterpret_cast<Fn_t>(vt[1])(&task);
+        EXPECT(runs == 1);
+        EXPECT(disposes == 1);
     }
 }  // namespace
 
 int main()
 {
     InitMockNodeVtable();
-    InitMockMreVtable();
 
-    TestPart1DetachOrphanFix();
-    TestPart2ZombieMreCleanup();
-    TestPart3FadeNodeDedup();
+    TestPart1DetachGuard();
+    TestVtableChainingValidation();
+    TestPart2PredicatesInIsolation();
+    TestIniClampingAndLegacyKeys();
+    TestTaskDelegateAbi();
 
     if (g_failures == 0) {
         std::cout << "test_art_object_leak_fix: ALL PASSED\n";
